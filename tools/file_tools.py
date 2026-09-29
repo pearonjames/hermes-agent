@@ -439,6 +439,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     if not is_extractable_document(str(_resolved)):
         return None
     file_ops = _get_file_ops(task_id)
+    resolved_str = str(_resolved)
+    version_before = _file_metadata(resolved_str) if _file_ops_uses_host_paths(file_ops) else None
     try:
         binary = file_ops.read_file_bytes(str(_resolved), max_bytes=MAX_DOCUMENT_BYTES)
         if binary.error or binary.base64_content is None:
@@ -488,14 +490,23 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
         redacted = result_dict["content"] != rendered
     else:
         redacted = False
-    if (offset == 1 and not result_dict["truncated"] and not redacted
-            and not truncated_lines and not result_dict.get("truncated_lines")):
-        # The whole document was shown, so a text-authorable format (.ipynb)
-        # may later be overwritten by write_file; the binary-container guard
-        # keeps refusing .docx/.xlsx/.pdf regardless of this baseline.
-        _mark_full_write_baseline(str(_resolved), task_id)
-        _update_read_timestamp(str(_resolved), task_id)
-        file_state.record_read(task_id, str(_resolved))
+    # Record only pages actually displayed from a stable file version. This is
+    # the same tracker used for ordinary text reads, including paginated reads.
+    if version_before is not None:
+        if result_dict.get("truncated_by") == "bytes":
+            end_line = int(result_dict["next_offset"]) - 1
+        else:
+            end_line = min(offset + limit - 1, total_lines)
+        with _read_tracker_lock:
+            task_data = _task_data(task_id)
+        _record_successful_read(
+            task_data, task_id, path, resolved_str, offset, limit,
+            (resolved_str, offset, limit),
+            partial=(offset > 1) or bool(result_dict["truncated"]),
+            redacted=redacted or truncated_lines or bool(result_dict.get("truncated_lines")),
+            end_line=end_line, total_lines=total_lines,
+            version_before=version_before,
+        )
     return json.dumps(result_dict, ensure_ascii=False)
 
 
@@ -564,17 +575,18 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
         baselines = task_data["full_write_baselines"]
         if stable and version is not None and count < 4:
             task_data["dedup"][dedup_key] = version_before
-            # A narrower view does not undo knowledge of these same bytes. Do
-            # not revive a baseline after a partial read of a different version.
-            complete = baselines.get(resolved_str) == version
-            if not complete:
-                complete = not partial
-                if partial and end_line is not None:
-                    complete, redacted = _note_read_coverage(
-                        task_data, resolved_str, version, offset, end_line, total_lines, redacted)
-                complete = complete and not redacted
+            # A baseline may originate from write_file, so track read coverage
+            # independently even when the overwrite guard already says complete.
+            read_complete = not partial and not redacted
+            if partial and end_line is not None:
+                covered, any_redacted = _note_read_coverage(
+                    task_data, resolved_str, version, offset, end_line, total_lines, redacted)
+                read_complete = covered and not any_redacted
+            complete = baselines.get(resolved_str) == version or read_complete
             if complete:
                 baselines[resolved_str] = version
+            if read_complete:
+                task_data["full_read_versions"][resolved_str] = version
         if not complete:
             baselines.pop(resolved_str, None)
         if not stable or count >= 4:

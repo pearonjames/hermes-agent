@@ -52,7 +52,7 @@ def _task_data(task_id: str) -> dict:
     (search_tool / tests create partial entries). Lock must be held."""
     task_data = _read_tracker.setdefault(task_id, {
         "last_key": None, "consecutive": 0, "read_history": set()})
-    for key in ("dedup", "dedup_hits", "read_timestamps", "read_coverage", "full_write_baselines"):
+    for key in ("dedup", "dedup_hits", "read_timestamps", "read_coverage", "full_write_baselines", "full_read_versions"):
         task_data.setdefault(key, {})
     task_data.setdefault("dedup_generation_reads", set())
     return task_data
@@ -89,6 +89,7 @@ def _cap_read_tracker_data(task_data: dict) -> None:
         ("dedup_generation_reads", _DEDUP_CAP),
         ("read_timestamps", _READ_TIMESTAMPS_CAP),
         ("read_coverage", _READ_TIMESTAMPS_CAP),
+        ("full_read_versions", _READ_TIMESTAMPS_CAP),
         ("full_write_baselines", _FULL_WRITE_BASELINES_CAP),
         ("not_found", _NOT_FOUND_CAP)):
         container = task_data.get(key)
@@ -174,6 +175,8 @@ def reset_file_dedup(task_id: str = None):
             if "dedup_hits" in task_data:
                 task_data["dedup_hits"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
+            task_data.setdefault("full_read_versions", {}).clear()
+            task_data.setdefault("read_coverage", {}).clear()
         candidates = [(task_data, dict(task_data.get("full_write_baselines", {})))
                       for task_data in targets]
     for task_data, baselines in candidates:
@@ -292,6 +295,14 @@ def _has_full_write_baseline(resolved: str, task_id: str) -> bool:
 
 
 _READ_COVERAGE_RANGES_CAP = 256
+
+
+def has_complete_read(resolved: str, task_id: str) -> bool:
+    """True only for a currently verified, unredacted whole-file read (not a write)."""
+    with _read_tracker_lock:
+        data = _read_tracker.get(task_id) or {}
+        version = data.get("full_read_versions", {}).get(resolved)
+    return version is not None and _file_version(resolved) == version
 
 
 def _note_read_coverage(task_data: dict, resolved: str, version: tuple, start: int, end: int,

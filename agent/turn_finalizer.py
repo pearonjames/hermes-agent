@@ -25,7 +25,7 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic", "_full_read_audit_synthetic")
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -514,6 +514,21 @@ def finalize_turn(
 ):
     """Run the post-loop finalization and return the turn ``result`` dict."""
     from agent.conversation_loop import logger
+
+    # All recovery exits reach here, including max-iteration summarization. A
+    # previously streamed candidate must never be returned as a completed scan.
+    audit = getattr(agent, "_full_read_audit", None)
+    if audit is not None and not interrupted:
+        try:
+            missing = audit.missing(effective_task_id)
+            if missing:
+                final_response = audit.incomplete_notice(effective_task_id)
+                _turn_exit_reason = "full_read_incomplete"
+                failed = True
+        except Exception as exc:
+            final_response = f"Read verification failed: {exc}. No summary or analysis was delivered."
+            _turn_exit_reason = "full_read_verification_failed"
+            failed = True
 
     final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(
         agent, final_response=final_response, api_call_count=api_call_count,

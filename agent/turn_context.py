@@ -1038,6 +1038,15 @@ def build_turn_context(
         persist_user_timestamp, persist_user_platform_id,
     )
     _reset_per_turn_agent_state(agent)
+    # Snapshot the explicit whole-folder reading scope at admission, not after
+    # the model has selected a convenient subset. Use file-tool cwd resolution.
+    from pathlib import Path
+    from agent.full_read_audit import install_for_turn
+    from tools.file_tools_paths import _resolve_base_dir
+    install_for_turn(
+        agent, persist_user_message if isinstance(persist_user_message, str) else user_message,
+        Path(_resolve_base_dir(effective_task_id)),
+    )
 
     _preview_text = summarize_user_message_for_log(user_message)
     _msg_preview = _preview_text[:80] + ("..." if len(_preview_text) > 80 else "")

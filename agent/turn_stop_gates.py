@@ -129,6 +129,46 @@ def apply_stop_gates(
             ),
         )
 
+    audit = getattr(agent, "_full_read_audit", None)
+    if audit is not None:
+        if audit.inventory_error:
+            # There is no concrete inventory to read; the finalizer delivers
+            # the verification failure without asking the model to retry.
+            return StopGateVerdict(
+                continue_turn=False, final_response=final_response,
+                pending_verification_response=None,
+                pending_verification_response_previewed=False,
+            )
+        try:
+            missing = audit.missing(getattr(agent, "_current_task_id", ""))
+            notice = audit.incomplete_notice(getattr(agent, "_current_task_id", "")) if missing else None
+        except Exception as exc:
+            notice = f"Read verification failed: {exc}. Do not summarize."
+        if notice:
+            if getattr(agent, "_full_read_audit_nudges", 0) >= 1:
+                # The finalizer reports the incomplete read once; never spend the
+                # remaining turn budget repeating a request that made no progress.
+                return StopGateVerdict(
+                    continue_turn=False, final_response=final_response,
+                    pending_verification_response=None,
+                    pending_verification_response_previewed=False,
+                )
+            agent._full_read_audit_nudges = 1
+            # The attempted answer is discarded, not previewed or kept as a
+            # budget fallback. Both rows are private retry scaffolding.
+            final_msg["_full_read_audit_synthetic"] = True
+            append_message(messages, final_msg)
+            append_message(messages, {
+                "role": "user", "content": notice + "\nRead every listed file completely before answering.",
+                "_full_read_audit_synthetic": True,
+            })
+            agent._session_messages = messages
+            return StopGateVerdict(
+                continue_turn=True, final_response=None,
+                pending_verification_response=None,
+                pending_verification_response_previewed=False,
+            )
+
     _verify_nudge = _verify_on_stop_nudge(agent)
     if _verify_nudge:
         agent._verification_stop_nudges = getattr(agent, "_verification_stop_nudges", 0) + 1
