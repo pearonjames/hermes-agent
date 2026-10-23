@@ -190,6 +190,9 @@ export function ChatSidebar({
   // Short name of a just-saved model awaiting confirm to reload (a fresh chat
   // session is how the running chat adopts it; we confirm before discarding it).
   const [pendingReloadModel, setPendingReloadModel] = useState<string | null>(null)
+  // Sidecar session id — stored so the model picker can use the gw config.set
+  // RPC for session-only model switches (no config.yaml write).
+  const [sidecarSessionId, setSidecarSessionId] = useState<string | null>(null)
 
   const refreshEffectiveModel = useCallback(() => {
     void api
@@ -338,8 +341,8 @@ export function ChatSidebar({
 
     // Create the sidecar session so the gateway surfaces session-scoped
     // signals (connection state, credential warnings). It's independent of the
-    // PTY pane's session by design. The model picker no longer rides this
-    // session — it writes config.yaml over REST — so we don't track its id.
+    // PTY pane's session by design. We store the session_id so the model
+    // picker can use the gw config.set RPC (session-only, no config.yaml write).
     gw.connect()
       .then(() => {
         if (cancelled) {
@@ -348,6 +351,11 @@ export function ChatSidebar({
         // close_on_disconnect: the gateway reaps this sidecar session (and its
         // slash_worker subprocess) when the WS drops, instead of leaking it.
         return gw.request<{ session_id: string }>('session.create', sidecarSessionCreateParams(profile))
+      })
+      .then((res) => {
+        if (!cancelled && res?.session_id) {
+          setSidecarSessionId(res.session_id)
+        }
       })
       .catch((e: Error) => {
         if (!cancelled) {
@@ -645,32 +653,12 @@ export function ChatSidebar({
 
       {modelOpen && (
         <ModelPickerDialog
-          // Same path the Models page uses (REST /api/model/set), not the
-          // sidecar config.set RPC, which didn't reliably land in the
-          // config.yaml the agent boots from. Always persisted (alwaysGlobal).
-          loader={() => api.getModelOptions(profile)}
-          alwaysGlobal
-          onApply={async ({ provider, model, confirmExpensiveModel }) => {
-            setModelNotice(null)
-            setPendingReloadModel(null)
-            const result = await api.setModelAssignment(
-              {
-                confirm_expensive_model: confirmExpensiveModel,
-                scope: 'main',
-                provider,
-                model
-              },
-              profile
-            )
-            // confirm_required => the dialog shows the expensive-model prompt
-            // and calls back; don't announce until the user confirms.
-            if (!result.confirm_required) {
-              refreshEffectiveModel()
-              // Ask before reloading: applying the model starts a fresh chat.
-              setPendingReloadModel(model.split('/').slice(-1)[0])
-            }
-            return result
-          }}
+          // Use the gw config.set RPC on the sidecar session so model switches
+          // are session-only — they do NOT write to config.yaml. The default
+          // (model.default in config) stays locked; new sessions always start
+          // with it. Mid-session switches affect only the current session.
+          gw={gw}
+          sessionId={sidecarSessionId ?? undefined}
           onClose={() => {
             setModelOpen(false)
             refreshEffectiveModel()
